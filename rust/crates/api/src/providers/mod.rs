@@ -33,6 +33,8 @@ pub enum ProviderKind {
     Anthropic,
     Xai,
     OpenAi,
+    /// Local [LM Studio](https://lmstudio.ai/) OpenAI-compatible server.
+    LmStudio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +146,7 @@ pub fn resolve_model_alias(model: &str) -> String {
                     "grok-2" => "grok-2",
                     _ => trimmed,
                 },
-                ProviderKind::OpenAi => trimmed,
+                ProviderKind::OpenAi | ProviderKind::LmStudio => trimmed,
             })
         })
         .map_or_else(|| trimmed.to_string(), ToOwned::to_owned)
@@ -169,6 +171,17 @@ pub fn metadata_for_model(model: &str) -> Option<ProviderMetadata> {
             default_base_url: openai_compat::DEFAULT_XAI_BASE_URL,
         });
     }
+    // LM Studio local server — dedicated env vars so Qwen and other model
+    // ids never collide with DashScope (`qwen/`) or generic OpenAI routing.
+    let lower = canonical.to_ascii_lowercase();
+    if lower.starts_with("lmstudio/") || lower.starts_with("lm-studio/") {
+        return Some(ProviderMetadata {
+            provider: ProviderKind::LmStudio,
+            auth_env: "LM_STUDIO_API_KEY",
+            base_url_env: "LM_STUDIO_BASE_URL",
+            default_base_url: openai_compat::DEFAULT_LM_STUDIO_BASE_URL,
+        });
+    }
     // Explicit provider-namespaced models (e.g. "openai/gpt-4.1-mini") must
     // route to the correct provider regardless of which auth env vars are set.
     // Without this, detect_provider_kind falls through to the auth-sniffer
@@ -182,11 +195,12 @@ pub fn metadata_for_model(model: &str) -> Option<ProviderMetadata> {
         });
     }
     // Alibaba DashScope compatible-mode endpoint. Routes qwen/* and bare
-    // qwen-* model names (qwen-max, qwen-plus, qwen-turbo, qwen-qwq, etc.)
-    // to the OpenAI-compat client pointed at DashScope's /compatible-mode/v1.
-    // Uses the OpenAi provider kind because DashScope speaks the OpenAI REST
-    // shape — only the base URL and auth env var differ.
-    if canonical.starts_with("qwen/") || canonical.starts_with("qwen-") {
+    // qwen-* model names only when DASHSCOPE_API_KEY is set; otherwise the
+    // same ids can target a local OpenAI-compat server (LM Studio, vLLM,
+    // etc.) via OPENAI_BASE_URL + OPENAI_API_KEY (see detect_provider_kind).
+    if (canonical.starts_with("qwen/") || canonical.starts_with("qwen-"))
+        && openai_compat::has_api_key("DASHSCOPE_API_KEY")
+    {
         return Some(ProviderMetadata {
             provider: ProviderKind::OpenAi,
             auth_env: "DASHSCOPE_API_KEY",
@@ -325,6 +339,11 @@ const FOREIGN_PROVIDER_ENV_VARS: &[(&str, &str, &str)] = &[
         "Alibaba DashScope",
         "prefix your model name with `qwen/` or `qwen-` (e.g. `--model qwen-plus`) so prefix routing selects the DashScope backend",
     ),
+    (
+        "LM_STUDIO_BASE_URL",
+        "LM Studio",
+        "prefix your model name with `lmstudio/` (e.g. `--model lmstudio/qwen3.5-9b`) so requests use `LM_STUDIO_BASE_URL` instead of DashScope or generic OpenAI routing",
+    ),
 ];
 
 /// Check whether an env var is set to a non-empty value either in the real
@@ -442,8 +461,8 @@ mod tests {
     use super::{
         anthropic_missing_credentials, anthropic_missing_credentials_hint, detect_provider_kind,
         load_dotenv_file, max_tokens_for_model, max_tokens_for_model_with_override,
-        model_token_limit, parse_dotenv, preflight_message_request, resolve_model_alias,
-        ProviderKind,
+        model_token_limit, openai_compat, parse_dotenv, preflight_message_request,
+        resolve_model_alias, ProviderKind,
     };
 
     /// Serializes every test in this module that mutates process-wide
@@ -525,13 +544,43 @@ mod tests {
     }
 
     #[test]
+    fn lmstudio_prefix_routes_to_lm_studio_even_with_dashscope_key() {
+        let _lock = env_lock();
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", Some("sk-dashscope-test"));
+        let meta = super::metadata_for_model("lmstudio/qwen/qwen3.5-9b").expect("lmstudio/");
+        assert_eq!(meta.provider, ProviderKind::LmStudio);
+        assert_eq!(meta.auth_env, "LM_STUDIO_API_KEY");
+        assert_eq!(
+            detect_provider_kind("lmstudio/my-local-model"),
+            ProviderKind::LmStudio
+        );
+    }
+
+    #[test]
+    fn lm_studio_base_url_falls_back_to_openai_base_url() {
+        let _lock = env_lock();
+        let _lm_url = EnvVarGuard::set("LM_STUDIO_BASE_URL", None);
+        let _openai_url = EnvVarGuard::set(
+            "OPENAI_BASE_URL",
+            Some("http://10.20.30.40:1234/v1"),
+        );
+        let url = openai_compat::read_base_url(openai_compat::OpenAiCompatConfig::lm_studio());
+        assert_eq!(url, "http://10.20.30.40:1234/v1");
+    }
+
+    #[test]
     fn qwen_prefix_routes_to_dashscope_not_anthropic() {
         // User request from Discord #clawcode-get-help: web3g wants to use
         // Qwen 3.6 Plus via native Alibaba DashScope API (not OpenRouter,
         // which has lower rate limits). metadata_for_model must route
         // qwen/* and bare qwen-* to the OpenAi provider kind pointed at
-        // the DashScope compatible-mode endpoint, regardless of whether
-        // ANTHROPIC_API_KEY is present in the environment.
+        // the DashScope compatible-mode endpoint when DASHSCOPE_API_KEY is
+        // set, regardless of whether ANTHROPIC_API_KEY is present.
+        let _lock = env_lock();
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", Some("sk-dashscope-test"));
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+        let _base = EnvVarGuard::set("OPENAI_BASE_URL", None);
+
         let meta = super::metadata_for_model("qwen/qwen-max")
             .expect("qwen/ prefix must resolve to DashScope metadata");
         assert_eq!(meta.provider, ProviderKind::OpenAi);
@@ -551,6 +600,29 @@ mod tests {
             kind,
             ProviderKind::OpenAi,
             "qwen/ prefix must win over auth-sniffer order"
+        );
+    }
+
+    #[test]
+    fn qwen_prefix_uses_openai_compat_when_dashscope_key_absent() {
+        let _lock = env_lock();
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _base = EnvVarGuard::set(
+            "OPENAI_BASE_URL",
+            Some("http://127.0.0.1:1234/v1"),
+        );
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", Some("lm-studio-token"));
+        let _anthropic_key = EnvVarGuard::set("ANTHROPIC_API_KEY", None);
+        let _anthropic_token = EnvVarGuard::set("ANTHROPIC_AUTH_TOKEN", None);
+
+        assert!(
+            super::metadata_for_model("qwen/qwen3.5-9b").is_none(),
+            "without DASHSCOPE_API_KEY, qwen/ must not lock routing to DashScope"
+        );
+        assert_eq!(
+            detect_provider_kind("qwen/qwen3.5-9b"),
+            ProviderKind::OpenAi,
+            "LM Studio / OpenAI-compat users should reach OpenAi via OPENAI_BASE_URL"
         );
     }
 
@@ -848,6 +920,30 @@ NO_EQUALS_LINE
         assert!(
             hint.contains("grok"),
             "hint should suggest a grok-prefixed model alias: {hint}"
+        );
+    }
+
+    #[test]
+    fn anthropic_missing_credentials_hint_detects_lm_studio_base_url() {
+        let _lock = env_lock();
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+        let _xai = EnvVarGuard::set("XAI_API_KEY", None);
+        let _dashscope = EnvVarGuard::set("DASHSCOPE_API_KEY", None);
+        let _lm = EnvVarGuard::set(
+            "LM_STUDIO_BASE_URL",
+            Some("http://127.0.0.1:1234/v1"),
+        );
+
+        let hint = anthropic_missing_credentials_hint()
+            .expect("LM_STUDIO_BASE_URL presence should produce a hint");
+
+        assert!(
+            hint.contains("LM_STUDIO_BASE_URL is set"),
+            "hint should name LM_STUDIO_BASE_URL: {hint}"
+        );
+        assert!(
+            hint.contains("lmstudio/"),
+            "hint should suggest the lmstudio/ prefix: {hint}"
         );
     }
 

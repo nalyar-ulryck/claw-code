@@ -19,6 +19,8 @@ use super::{preflight_message_request, Provider, ProviderFuture};
 pub const DEFAULT_XAI_BASE_URL: &str = "https://api.x.ai/v1";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_DASHSCOPE_BASE_URL: &str = "https://dashscope.aliyuncs.com/compatible-mode/v1";
+/// Default LM Studio local OpenAI-compatible API (`Developer` → model server port).
+pub const DEFAULT_LM_STUDIO_BASE_URL: &str = "http://127.0.0.1:1234/v1";
 const REQUEST_ID_HEADER: &str = "request-id";
 const ALT_REQUEST_ID_HEADER: &str = "x-request-id";
 const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
@@ -36,6 +38,7 @@ pub struct OpenAiCompatConfig {
 const XAI_ENV_VARS: &[&str] = &["XAI_API_KEY"];
 const OPENAI_ENV_VARS: &[&str] = &["OPENAI_API_KEY"];
 const DASHSCOPE_ENV_VARS: &[&str] = &["DASHSCOPE_API_KEY"];
+const LM_STUDIO_ENV_VARS: &[&str] = &["LM_STUDIO_API_KEY"];
 
 impl OpenAiCompatConfig {
     #[must_use]
@@ -72,12 +75,24 @@ impl OpenAiCompatConfig {
         }
     }
 
+    /// Local LM Studio server (OpenAI-compatible `/v1/chat/completions`).
+    #[must_use]
+    pub const fn lm_studio() -> Self {
+        Self {
+            provider_name: "LM Studio",
+            api_key_env: "LM_STUDIO_API_KEY",
+            base_url_env: "LM_STUDIO_BASE_URL",
+            default_base_url: DEFAULT_LM_STUDIO_BASE_URL,
+        }
+    }
+
     #[must_use]
     pub fn credential_env_vars(self) -> &'static [&'static str] {
         match self.provider_name {
             "xAI" => XAI_ENV_VARS,
             "OpenAI" => OPENAI_ENV_VARS,
             "DashScope" => DASHSCOPE_ENV_VARS,
+            "LM Studio" => LM_STUDIO_ENV_VARS,
             _ => &[],
         }
     }
@@ -117,11 +132,20 @@ impl OpenAiCompatClient {
     }
 
     pub fn from_env(config: OpenAiCompatConfig) -> Result<Self, ApiError> {
-        let Some(api_key) = read_env_non_empty(config.api_key_env)? else {
-            return Err(ApiError::missing_credentials(
-                config.provider_name,
-                config.credential_env_vars(),
-            ));
+        let api_key = if config.provider_name == "LM Studio" {
+            // LM Studio often uses a dummy Bearer token; allow missing key
+            // or reuse OPENAI_API_KEY for users migrating from generic routing.
+            read_env_non_empty(config.api_key_env)?
+                .or(read_env_non_empty("OPENAI_API_KEY")?)
+                .unwrap_or_else(|| "lm-studio".to_string())
+        } else {
+            let Some(api_key) = read_env_non_empty(config.api_key_env)? else {
+                return Err(ApiError::missing_credentials(
+                    config.provider_name,
+                    config.credential_env_vars(),
+                ));
+            };
+            api_key
         };
         Ok(Self::new(api_key, config))
     }
@@ -768,21 +792,25 @@ fn is_reasoning_model(model: &str) -> bool {
         || canonical.contains("thinking")
 }
 
-/// Strip routing prefix (e.g., "openai/gpt-4" → "gpt-4") for the wire.
-/// The prefix is used only to select transport; the backend expects the
-/// bare model id.
-fn strip_routing_prefix(model: &str) -> &str {
-    if let Some(pos) = model.find('/') {
+/// Strip **claw-only** routing prefixes (`openai/`, `lmstudio/`, …) for the wire.
+/// Does **not** strip a leading `qwen/` segment: many backends (LM Studio, etc.)
+/// use HuggingFace-style ids like `qwen/qwen3.5-9b` verbatim — removing `qwen/`
+/// would turn them into invalid names (`qwen3.5-9b`). DashScope routing still
+/// selects the backend from the user model string; the provider expects ids such
+/// as `qwen-plus` or `qwen/qwen-max` as configured on their side.
+fn strip_routing_prefix(mut model: &str) -> &str {
+    loop {
+        let Some(pos) = model.find('/') else {
+            return model;
+        };
         let prefix = &model[..pos];
-        // Only strip if the prefix before "/" is a known routing prefix,
-        // not if "/" appears in the middle of the model name for other reasons.
-        if matches!(prefix, "openai" | "xai" | "grok" | "qwen") {
-            &model[pos + 1..]
-        } else {
-            model
+        let strip = matches!(prefix, "openai" | "xai" | "grok")
+            || prefix.eq_ignore_ascii_case("lmstudio")
+            || prefix.eq_ignore_ascii_case("lm-studio");
+        if !strip {
+            return model;
         }
-    } else {
-        model
+        model = &model[pos + 1..];
     }
 }
 
@@ -1211,9 +1239,26 @@ pub fn has_api_key(key: &str) -> bool {
         .is_some()
 }
 
+fn base_url_from_env_or_dotenv(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| super::dotenv_value(key))
+}
+
 #[must_use]
 pub fn read_base_url(config: OpenAiCompatConfig) -> String {
-    std::env::var(config.base_url_env).unwrap_or_else(|_| config.default_base_url.to_string())
+    if let Some(url) = base_url_from_env_or_dotenv(config.base_url_env) {
+        return url;
+    }
+    // Users often already export OPENAI_* for LM Studio; keep that working
+    // when the model uses the `lmstudio/` prefix but LM_STUDIO_BASE_URL is unset.
+    if config.provider_name == "LM Studio" {
+        if let Some(url) = base_url_from_env_or_dotenv("OPENAI_BASE_URL") {
+            return url;
+        }
+    }
+    config.default_base_url.to_string()
 }
 
 fn chat_completions_endpoint(base_url: &str) -> String {
@@ -1536,6 +1581,18 @@ mod tests {
         assert_eq!(payload["frequency_penalty"], 0.5);
         assert_eq!(payload["presence_penalty"], 0.3);
         assert_eq!(payload["stop"], json!(["\n"]));
+    }
+
+    #[test]
+    fn strips_lmstudio_prefix_preserves_hf_qwen_model_id_on_wire() {
+        let request = MessageRequest {
+            model: "lmstudio/qwen/qwen3.5-9b".to_string(),
+            max_tokens: 16,
+            messages: vec![],
+            ..Default::default()
+        };
+        let payload = build_chat_completion_request(&request, OpenAiCompatConfig::lm_studio());
+        assert_eq!(payload["model"], "qwen/qwen3.5-9b");
     }
 
     #[test]

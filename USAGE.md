@@ -121,7 +121,7 @@ cd rust
 
 **Why this matters:** if you paste an `sk-ant-*` key into `ANTHROPIC_AUTH_TOKEN`, Anthropic's API will return `401 Invalid bearer token` because `sk-ant-*` keys are rejected over the Bearer header. The fix is a one-line env var swap — move the key to `ANTHROPIC_API_KEY`. Recent `claw` builds detect this exact shape (401 + `sk-ant-*` in the Bearer slot) and append a hint to the error message pointing at the fix.
 
-**If you meant a different provider:** if `claw` reports missing Anthropic credentials but you already have `OPENAI_API_KEY`, `XAI_API_KEY`, or `DASHSCOPE_API_KEY` exported, you most likely forgot to prefix the model name with the provider's routing prefix. Use `--model openai/gpt-4.1-mini` (OpenAI-compat / OpenRouter / Ollama), `--model grok` (xAI), or `--model qwen-plus` (DashScope) and the prefix router will select the right backend regardless of the ambient credentials. The error message now includes a hint that names the detected env var.
+**If you meant a different provider:** if `claw` reports missing Anthropic credentials but you already have `OPENAI_API_KEY`, `XAI_API_KEY`, `DASHSCOPE_API_KEY`, or `LM_STUDIO_BASE_URL` exported, you most likely forgot to prefix the model name with the provider's routing prefix. Use `--model openai/gpt-4.1-mini` (OpenAI-compat / OpenRouter / Ollama), `--model grok` (xAI), `--model qwen-plus` (DashScope when `DASHSCOPE_API_KEY` is set), or `--model lmstudio/<id>` (LM Studio) and the prefix router will select the right backend regardless of the ambient credentials. The error message now includes a hint that names the detected env var.
 
 ## Local Models
 
@@ -157,6 +157,23 @@ cd rust
 ./target/debug/claw --model "llama3.2" prompt "summarize this repository in one sentence"
 ```
 
+### LM Studio
+
+Dedicated env vars avoid clashes with DashScope (`qwen/…`) and generic OpenAI routing. Use the `lmstudio/` prefix; only that routing segment is stripped — HuggingFace-style ids stay intact (e.g. `lmstudio/qwen/qwen3.5-9b` → `qwen/qwen3.5-9b` on the wire, matching `/v1/models`).
+
+```bash
+export LM_STUDIO_BASE_URL="http://127.0.0.1:1234/v1"
+# Optional — LM Studio accepts any Bearer token; falls back to OPENAI_API_KEY then a dummy value
+export LM_STUDIO_API_KEY="local-dev-token"
+
+cd rust
+./target/debug/claw --model "lmstudio/qwen3.5-9b" prompt "hello"
+```
+
+If `LM_STUDIO_BASE_URL` is unset, the client reuses a non-empty `OPENAI_BASE_URL` (handy when you already pointed OpenAI-compat at LM Studio). Default when both are unset: `http://127.0.0.1:1234/v1`.
+
+Use a `claw` binary built from this repository so `lmstudio/` routing and prefix stripping are active; an older install will show `via openai` and send the raw `lmstudio/…` string to the server, which LM Studio rejects with “Invalid model identifier”.
+
 ### OpenRouter
 
 ```bash
@@ -180,13 +197,13 @@ cd rust
 ./target/debug/claw --model "qwen-plus" prompt "hello"
 ```
 
-Model names starting with `qwen/` or `qwen-` are automatically routed to the DashScope compatible-mode endpoint (`https://dashscope.aliyuncs.com/compatible-mode/v1`). You do **not** need to set `OPENAI_BASE_URL` or unset `ANTHROPIC_API_KEY` — the model prefix wins over the ambient credential sniffer.
+When `DASHSCOPE_API_KEY` is set, model names starting with `qwen/` or `qwen-` route to the DashScope compatible-mode endpoint (`https://dashscope.aliyuncs.com/compatible-mode/v1`). Without that key, the same names follow normal OpenAI-compat detection (e.g. `OPENAI_BASE_URL` for Ollama or LM Studio). For LM Studio specifically, prefer `--model lmstudio/…` and `LM_STUDIO_*` env vars so Qwen ids never hit DashScope by mistake.
 
 Reasoning variants (`qwen-qwq-*`, `qwq-*`, `*-thinking`) automatically strip `temperature`/`top_p`/`frequency_penalty`/`presence_penalty` before the request hits the wire (these params are rejected by reasoning models).
 
 ## Supported Providers & Models
 
-`claw` has three built-in provider backends. The provider is selected automatically based on the model name, falling back to whichever credential is present in the environment.
+`claw` selects among several built-in provider backends from the model name and environment.
 
 ### Provider matrix
 
@@ -196,10 +213,11 @@ Reasoning variants (`qwen-qwq-*`, `qwq-*`, `*-thinking`) automatically strip `te
 | **xAI** | OpenAI-compatible | `XAI_API_KEY` | `XAI_BASE_URL` | `https://api.x.ai/v1` |
 | **OpenAI-compatible** | OpenAI Chat Completions | `OPENAI_API_KEY` | `OPENAI_BASE_URL` | `https://api.openai.com/v1` |
 | **DashScope** (Alibaba) | OpenAI-compatible | `DASHSCOPE_API_KEY` | `DASHSCOPE_BASE_URL` | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| **LM Studio** | OpenAI-compatible | `LM_STUDIO_API_KEY` (optional; may reuse `OPENAI_API_KEY`) | `LM_STUDIO_BASE_URL` | `http://127.0.0.1:1234/v1` |
 
 The OpenAI-compatible backend also serves as the gateway for **OpenRouter**, **Ollama**, and any other service that speaks the OpenAI `/v1/chat/completions` wire format — just point `OPENAI_BASE_URL` at the service.
 
-**Model-name prefix routing:** If a model name starts with `openai/`, `gpt-`, `qwen/`, or `qwen-`, the provider is selected by the prefix regardless of which env vars are set. This prevents accidental misrouting to Anthropic when multiple credentials exist in the environment.
+**Model-name prefix routing:** If a model name starts with `openai/`, `gpt-`, `lmstudio/` (or `lm-studio/`), `qwen/`, or `qwen-` (DashScope only when `DASHSCOPE_API_KEY` is set), the provider is selected by the prefix. This prevents accidental misrouting to Anthropic when multiple credentials exist in the environment.
 
 ### Tested models and aliases
 

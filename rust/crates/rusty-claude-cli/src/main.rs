@@ -1107,11 +1107,13 @@ fn provider_label(kind: ProviderKind) -> &'static str {
         ProviderKind::Anthropic => "anthropic",
         ProviderKind::Xai => "xai",
         ProviderKind::OpenAi => "openai",
+        ProviderKind::LmStudio => "lm-studio",
     }
 }
 
 fn format_connected_line(model: &str) -> String {
-    let provider = provider_label(detect_provider_kind(model));
+    let resolved = api::resolve_model_alias(model);
+    let provider = provider_label(detect_provider_kind(&resolved));
     format!("Connected: {model} via {provider}")
 }
 
@@ -6942,17 +6944,16 @@ impl AnthropicRuntimeClient {
                     .with_prompt_cache(PromptCache::new(session_id));
                 ApiProviderClient::Anthropic(inner)
             }
-            ProviderKind::Xai | ProviderKind::OpenAi => {
+            ProviderKind::Xai | ProviderKind::OpenAi | ProviderKind::LmStudio => {
                 // The api crate's `ProviderClient::from_model_with_anthropic_auth`
                 // with `None` for the anthropic auth routes via
                 // `detect_provider_kind` and builds an
                 // `OpenAiCompatClient::from_env` with the matching
-                // `OpenAiCompatConfig` (openai / xai / dashscope).
+                // `OpenAiCompatConfig` (openai / xai / dashscope / lm studio).
                 // That reads the correct API-key env var and BASE_URL
                 // override internally, so this one call covers OpenAI,
-                // OpenRouter, xAI, DashScope, Ollama, and any other
-                // OpenAI-compat endpoint users configure via
-                // `OPENAI_BASE_URL` / `XAI_BASE_URL` / `DASHSCOPE_BASE_URL`.
+                // OpenRouter, xAI, DashScope, LM Studio, Ollama, and any other
+                // OpenAI-compat endpoint users configure via env.
                 ApiProviderClient::from_model_with_anthropic_auth(&resolved_model, None)?
             }
         };
@@ -10205,6 +10206,15 @@ mod tests {
         let line = format_connected_line(model);
 
         assert_eq!(line, "Connected: grok-3 via xai");
+    }
+
+    #[test]
+    fn format_connected_line_renders_lm_studio_provider_for_lmstudio_prefix() {
+        let model = "lmstudio/qwen3";
+
+        let line = format_connected_line(model);
+
+        assert_eq!(line, "Connected: lmstudio/qwen3 via lm-studio");
     }
 
     #[test]

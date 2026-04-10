@@ -11,6 +11,7 @@ pub enum ProviderClient {
     Anthropic(AnthropicClient),
     Xai(OpenAiCompatClient),
     OpenAi(OpenAiCompatClient),
+    LmStudio(OpenAiCompatClient),
 }
 
 impl ProviderClient {
@@ -30,6 +31,9 @@ impl ProviderClient {
             })),
             ProviderKind::Xai => Ok(Self::Xai(OpenAiCompatClient::from_env(
                 OpenAiCompatConfig::xai(),
+            )?)),
+            ProviderKind::LmStudio => Ok(Self::LmStudio(OpenAiCompatClient::from_env(
+                OpenAiCompatConfig::lm_studio(),
             )?)),
             ProviderKind::OpenAi => {
                 // DashScope models (qwen-*) also return ProviderKind::OpenAi because they
@@ -52,6 +56,7 @@ impl ProviderClient {
             Self::Anthropic(_) => ProviderKind::Anthropic,
             Self::Xai(_) => ProviderKind::Xai,
             Self::OpenAi(_) => ProviderKind::OpenAi,
+            Self::LmStudio(_) => ProviderKind::LmStudio,
         }
     }
 
@@ -67,7 +72,7 @@ impl ProviderClient {
     pub fn prompt_cache_stats(&self) -> Option<PromptCacheStats> {
         match self {
             Self::Anthropic(client) => client.prompt_cache_stats(),
-            Self::Xai(_) | Self::OpenAi(_) => None,
+            Self::Xai(_) | Self::OpenAi(_) | Self::LmStudio(_) => None,
         }
     }
 
@@ -75,7 +80,7 @@ impl ProviderClient {
     pub fn take_last_prompt_cache_record(&self) -> Option<PromptCacheRecord> {
         match self {
             Self::Anthropic(client) => client.take_last_prompt_cache_record(),
-            Self::Xai(_) | Self::OpenAi(_) => None,
+            Self::Xai(_) | Self::OpenAi(_) | Self::LmStudio(_) => None,
         }
     }
 
@@ -85,7 +90,9 @@ impl ProviderClient {
     ) -> Result<MessageResponse, ApiError> {
         match self {
             Self::Anthropic(client) => client.send_message(request).await,
-            Self::Xai(client) | Self::OpenAi(client) => client.send_message(request).await,
+            Self::Xai(client) | Self::OpenAi(client) | Self::LmStudio(client) => {
+                client.send_message(request).await
+            }
         }
     }
 
@@ -98,7 +105,7 @@ impl ProviderClient {
                 .stream_message(request)
                 .await
                 .map(MessageStream::Anthropic),
-            Self::Xai(client) | Self::OpenAi(client) => client
+            Self::Xai(client) | Self::OpenAi(client) | Self::LmStudio(client) => client
                 .stream_message(request)
                 .await
                 .map(MessageStream::OpenAiCompat),
@@ -236,6 +243,34 @@ mod tests {
                 "Expected ProviderClient::OpenAi for qwen-plus, got: {:?}",
                 other
             ),
+        }
+    }
+
+    #[test]
+    fn lm_studio_model_uses_lm_studio_config_and_base_url() {
+        let _lock = env_lock();
+        let _lm_url = EnvVarGuard::set(
+            "LM_STUDIO_BASE_URL",
+            Some("http://10.0.0.5:1234/v1"),
+        );
+        let _lm_key = EnvVarGuard::set("LM_STUDIO_API_KEY", None);
+        let _openai = EnvVarGuard::set("OPENAI_API_KEY", None);
+
+        let client = ProviderClient::from_model("lmstudio/qwen3");
+        assert!(
+            client.is_ok(),
+            "lmstudio/ model should build without OPENAI_API_KEY, got: {:?}",
+            client.err()
+        );
+        match client.expect("client ok") {
+            ProviderClient::LmStudio(inner) => {
+                assert!(
+                    inner.base_url().contains("10.0.0.5"),
+                    "expected custom LM_STUDIO_BASE_URL, got {}",
+                    inner.base_url()
+                );
+            }
+            other => panic!("expected ProviderClient::LmStudio, got: {other:?}"),
         }
     }
 }
